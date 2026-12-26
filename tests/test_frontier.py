@@ -96,8 +96,8 @@ class HandTableTests(unittest.TestCase):
         self.assertEqual(round(weights[1], 6), 0.272727)
 
     def test_long_only_solver_agrees_with_the_closed_form(self) -> None:
-        # The unconstrained solution is already long-only, so SLSQP must
-        # land on the closed-form weights.
+        # The unconstrained solution is already long-only, so the search
+        # must land on the closed-form weights.
         closed = minimum_variance_portfolio(SIGMA)
         solved = minimum_variance_portfolio(SIGMA, long_only=True)
         for closed_value, solved_value in zip(closed, solved, strict=True):
@@ -400,21 +400,21 @@ def daily_covariance(
     return tuple(tuple(row) for row in covariance)
 
 
-def random_three_assets(
-    generator: random.Random, lowest: float, highest: float
+def random_assets(
+    generator: random.Random, lowest: float, highest: float, count: int = 3
 ) -> tuple[tuple[tuple[float, ...], ...], tuple[float, ...]]:
     """A daily covariance with annual volatilities in the range, and returns."""
 
-    factors = [[generator.gauss(0.0, 1.0) for _ in range(4)] for _ in range(3)]
+    factors = [[generator.gauss(0.0, 1.0) for _ in range(count + 1)] for _ in range(count)]
     lengths = [math.hypot(*row) for row in factors]
-    volatilities = [generator.uniform(lowest, highest) / math.sqrt(252.0) for _ in range(3)]
-    covariance = [[0.0] * 3 for _ in range(3)]
-    for i in range(3):
+    volatilities = [generator.uniform(lowest, highest) / math.sqrt(252.0) for _ in range(count)]
+    covariance = [[0.0] * count for _ in range(count)]
+    for i in range(count):
         for j in range(i + 1):
             product = math.fsum(a * b for a, b in zip(factors[i], factors[j], strict=True))
             value = product / (lengths[i] * lengths[j]) * volatilities[i] * volatilities[j]
             covariance[i][j] = covariance[j][i] = value
-    returns = tuple(round(generator.uniform(-0.05, 0.15), 4) for _ in range(3))
+    returns = tuple(round(generator.uniform(-0.05, 0.15), 4) for _ in range(count))
     return tuple(tuple(row) for row in covariance), returns
 
 
@@ -457,7 +457,7 @@ class MinimumTests(unittest.TestCase):
         generator = random.Random(58)  # noqa: S311 - reproducible fixture, not cryptography
         for lowest, highest in ((0.01, 0.03), (0.03, 0.08), (0.08, 0.40), (0.01, 0.40)):
             for case in range(40):
-                covariance, returns = random_three_assets(generator, lowest, highest)
+                covariance, returns = random_assets(generator, lowest, highest)
                 minimum = exact_long_only_minimum(covariance)
                 boundary = sum(
                     (w * Fraction(value) for w, value in zip(minimum, returns, strict=True)),
@@ -476,11 +476,23 @@ class MinimumTests(unittest.TestCase):
                         self.assert_weights(point.weights, exact, places=8)
                         self.assertEqual(point.efficient, Fraction(target) >= boundary)
 
+    def test_six_assets_match_every_subset_solved_exactly(self) -> None:
+        # With six assets the search often adds one that it has to drop
+        # again, which three assets rarely need.
+        generator = random.Random(6)  # noqa: S311 - reproducible fixture, not cryptography
+        for case in range(20):
+            covariance, returns = random_assets(generator, 0.01, 0.40, count=6)
+            target = generator.uniform(min(returns), max(returns))
+            with self.subTest(case=case):
+                (point,) = efficient_frontier(returns, covariance, (target,), long_only=True)
+                exact = exact_long_only_minimum(covariance, returns, target)
+                self.assert_weights(point.weights, exact, places=8)
+
     def test_an_unbounded_target_matches_its_exact_linear_system(self) -> None:
         generator = random.Random(85)  # noqa: S311 - reproducible fixture, not cryptography
         for lowest, highest in ((0.01, 0.03), (0.01, 0.40)):
             for case in range(40):
-                covariance, returns = random_three_assets(generator, lowest, highest)
+                covariance, returns = random_assets(generator, lowest, highest)
                 target = generator.uniform(-0.10, 0.20)
                 exact = exact_equality_minimum(
                     covariance,
@@ -577,6 +589,29 @@ class MinimumTests(unittest.TestCase):
                             minimum_variance_portfolio(scaled(SIGMA, factor), long_only=True)
                     else:
                         minimum_variance_portfolio(scaled(SIGMA, factor), long_only=True)
+
+    def test_an_answer_that_misses_its_constraints_is_refused(self) -> None:
+        cases = (
+            ("_equality_minimum", False, (0.4, 0.6 + 1e-6), "weights sum to"),
+            ("_equality_minimum", False, (0.41, 0.59), "missed the target"),
+            ("_solve_qp", True, (0.4, 0.6 + 1e-6), "weights sum to"),
+            ("_solve_qp", True, (0.41, 0.59), "missed the target"),
+        )
+        for name, long_only, answer, message in cases:
+            with (
+                self.subTest(name=name, message=message),
+                mock.patch.object(frontier, name, return_value=np.array(answer)),
+                mock.patch.object(
+                    frontier, "_minimum_variance_weights", return_value=np.array([8 / 11, 3 / 11])
+                ),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                efficient_frontier(MU, SIGMA, (0.08,), long_only=long_only)
+        with (
+            mock.patch.object(frontier, "_solve_qp", return_value=np.array([1.4, -0.4])),
+            self.assertRaisesRegex(ValueError, "negative long-only weight"),
+        ):
+            minimum_variance_portfolio(SIGMA, long_only=True)
 
     def test_an_edge_shared_by_two_assets_is_minimized_between_them(self) -> None:
         # At the highest return the second and third asset are the choice
