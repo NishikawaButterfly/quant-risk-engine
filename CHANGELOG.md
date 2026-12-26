@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26
+
+Two results could be wrong: the CVaR at 90% or 80%, and a point of the
+efficient frontier.
+
 ### Changed
 
 - Long-only portfolios come from an active-set search in place of SLSQP, and a
@@ -83,6 +88,7 @@ First tagged release.
 - The `quantrisk` command line, with `results.json` and `report.md` that are
   byte-identical across runs.
 
-[Unreleased]: https://github.com/NishikawaButterfly/quant-risk-engine/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/NishikawaButterfly/quant-risk-engine/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/NishikawaButterfly/quant-risk-engine/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/NishikawaButterfly/quant-risk-engine/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/NishikawaButterfly/quant-risk-engine/releases/tag/v0.1.0
