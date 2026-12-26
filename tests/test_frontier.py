@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import math
+import random
 import unittest
 from collections.abc import Sequence
-from itertools import pairwise
+from fractions import Fraction
+from itertools import combinations, pairwise
+from unittest import mock
 
+import numpy as np
+
+from quantrisk import frontier
 from quantrisk.frontier import (
     annualized_mean_returns,
     efficient_frontier,
@@ -288,6 +294,344 @@ class EfficientBranchTests(unittest.TestCase):
         self.assertEqual(tuple(point.efficient for point in points), expected)
         self.assertIn(False, expected)
         self.assertIn(True, expected)
+
+
+def scaled(covariance: Sequence[Sequence[float]], factor: float) -> tuple[tuple[float, ...], ...]:
+    return tuple(tuple(value * factor for value in row) for row in covariance)
+
+
+def solve_exactly(rows: list[list[Fraction]]) -> list[Fraction] | None:
+    """Gauss-Jordan on an augmented matrix; None when it is singular."""
+
+    size = len(rows)
+    for column in range(size):
+        pivot = next((row for row in range(column, size) if rows[row][column] != 0), None)
+        if pivot is None:
+            return None
+        rows[column], rows[pivot] = rows[pivot], rows[column]
+        rows[column] = [value / rows[column][column] for value in rows[column]]
+        for row in range(size):
+            factor = rows[row][column]
+            if row != column and factor != 0:
+                rows[row] = [
+                    value - factor * other
+                    for value, other in zip(rows[row], rows[column], strict=True)
+                ]
+    return [row[size] for row in rows]
+
+
+def exact_equality_minimum(
+    covariance: Sequence[Sequence[float]],
+    held: Sequence[int],
+    constraints: Sequence[tuple[Sequence[Fraction], Fraction]],
+) -> list[Fraction] | None:
+    """Minimum variance over the held assets, from the Lagrange system.
+
+    Each constraint is a row of coefficients over all assets and its
+    level. The answer has one weight per asset, zero when not held.
+    """
+
+    size, extra = len(held), len(constraints)
+    rows = [
+        [Fraction(covariance[i][j]) for j in held]
+        + [row[i] for row, _ in constraints]
+        + [Fraction()]
+        for i in held
+    ]
+    rows += [[row[i] for i in held] + [Fraction()] * extra + [level] for row, level in constraints]
+    solution = solve_exactly(rows)
+    if solution is None:
+        return None
+    weights = [Fraction()] * len(covariance)
+    for index, value in zip(held, solution[:size], strict=True):
+        weights[index] = value
+    return weights
+
+
+def exact_long_only_minimum(
+    covariance: Sequence[Sequence[float]],
+    expected_returns: Sequence[float] = (),
+    target: float | None = None,
+) -> list[Fraction]:
+    """The long-only minimum, by solving every subset of held assets.
+
+    The assets that the minimum holds solve their own system without
+    bounds, so the best subset answer without a short weight is the
+    minimum. A subset whose returns all equal the target needs the
+    budget alone; its system with both constraints is singular.
+    """
+
+    count = len(covariance)
+    budget = ([Fraction(1)] * count, Fraction(1))
+    best: tuple[Fraction, list[Fraction]] | None = None
+    for size in range(1, count + 1):
+        for held in combinations(range(count), size):
+            constraints = [budget]
+            if target is not None and any(expected_returns[i] != target for i in held):
+                constraints.append(
+                    ([Fraction(value) for value in expected_returns], Fraction(target))
+                )
+            weights = exact_equality_minimum(covariance, held, constraints)
+            if weights is None or min(weights) < 0:
+                continue
+            variance = sum(
+                (weights[i] * weights[j] * Fraction(covariance[i][j]) for i in held for j in held),
+                Fraction(),
+            )
+            if best is None or variance < best[0]:
+                best = (variance, weights)
+    if best is None:
+        raise AssertionError("no subset of the assets reaches the target")
+    return best[1]
+
+
+def daily_covariance(
+    volatilities: Sequence[float], correlations: Sequence[float]
+) -> tuple[tuple[float, ...], ...]:
+    """From annual volatilities and the correlations above the diagonal, row by row."""
+
+    count = len(volatilities)
+    covariance = [[0.0] * count for _ in range(count)]
+    for i, volatility in enumerate(volatilities):
+        covariance[i][i] = volatility * volatility / 252.0
+    for (i, j), correlation in zip(combinations(range(count), 2), correlations, strict=True):
+        value = correlation * (volatilities[i] * volatilities[j]) / 252.0
+        covariance[i][j] = covariance[j][i] = value
+    return tuple(tuple(row) for row in covariance)
+
+
+def random_three_assets(
+    generator: random.Random, lowest: float, highest: float
+) -> tuple[tuple[tuple[float, ...], ...], tuple[float, ...]]:
+    """A daily covariance with annual volatilities in the range, and returns."""
+
+    factors = [[generator.gauss(0.0, 1.0) for _ in range(4)] for _ in range(3)]
+    lengths = [math.hypot(*row) for row in factors]
+    volatilities = [generator.uniform(lowest, highest) / math.sqrt(252.0) for _ in range(3)]
+    covariance = [[0.0] * 3 for _ in range(3)]
+    for i in range(3):
+        for j in range(i + 1):
+            product = math.fsum(a * b for a, b in zip(factors[i], factors[j], strict=True))
+            value = product / (lengths[i] * lengths[j]) * volatilities[i] * volatilities[j]
+            covariance[i][j] = covariance[j][i] = value
+    returns = tuple(round(generator.uniform(-0.05, 0.15), 4) for _ in range(3))
+    return tuple(tuple(row) for row in covariance), returns
+
+
+class MinimumTests(unittest.TestCase):
+    """The answer is the minimum, whatever the size of the variances."""
+
+    def assert_weights(
+        self, weights: Sequence[float], expected: Sequence[Fraction | float], places: int = 9
+    ) -> None:
+        for weight, value in zip(weights, expected, strict=True):
+            self.assertAlmostEqual(weight, float(value), places=places)
+
+    def test_scaling_the_covariance_moves_neither_weights_nor_flags(self) -> None:
+        # The documented fixture. 1e-4 means annual volatilities of 0.32%
+        # and 0.48%. The targets straddle the boundary 7/110 = 0.0636...
+        targets = (0.055, 0.0636, MINIMUM_VARIANCE_RETURN, 0.0637, 0.07, 0.075, 0.09)
+        flags = (False, False, True, True, True, True, True)
+        for factor in (1e-6, 1e-4, 1e-2, 1.0, 1e2, 1e4):
+            for long_only in (False, True):
+                with self.subTest(factor=factor, long_only=long_only):
+                    sigma = scaled(SIGMA, factor)
+                    minimum = minimum_variance_portfolio(sigma, long_only=long_only)
+                    self.assert_weights(minimum, (8 / 11, 3 / 11), places=12)
+                    points = efficient_frontier(MU, sigma, targets, long_only=long_only)
+                    for target, point in zip(targets, points, strict=True):
+                        first = (0.10 - target) / 0.05
+                        self.assert_weights(point.weights, (first, 1.0 - first), places=12)
+                    self.assertEqual(tuple(point.efficient for point in points), flags)
+
+    def test_a_target_that_holds_three_assets(self) -> None:
+        # Two constraints leave one free direction, (-11, 10, 1). The
+        # minimum along it is (989/1427, 803/2854, 73/2854). No weight
+        # is negative, so the bounds change nothing.
+        for long_only in (False, True):
+            with self.subTest(long_only=long_only):
+                (point,) = efficient_frontier(MU_THREE, SIGMA_THREE, (0.05,), long_only=long_only)
+                self.assert_weights(point.weights, (989 / 1427, 803 / 2854, 73 / 2854), places=12)
+
+    def test_long_only_matches_every_subset_solved_exactly(self) -> None:
+        generator = random.Random(58)  # noqa: S311 - reproducible fixture, not cryptography
+        for lowest, highest in ((0.01, 0.03), (0.03, 0.08), (0.08, 0.40), (0.01, 0.40)):
+            for case in range(40):
+                covariance, returns = random_three_assets(generator, lowest, highest)
+                minimum = exact_long_only_minimum(covariance)
+                boundary = sum(
+                    (w * Fraction(value) for w, value in zip(minimum, returns, strict=True)),
+                    Fraction(),
+                )
+                # Inside the range, at an asset's own return, and at both edges.
+                inside = generator.uniform(min(returns), max(returns))
+                targets = (inside, *sorted(returns))
+                with self.subTest(lowest=lowest, highest=highest, case=case):
+                    self.assert_weights(
+                        minimum_variance_portfolio(covariance, long_only=True), minimum, places=8
+                    )
+                    points = efficient_frontier(returns, covariance, targets, long_only=True)
+                    for target, point in zip(targets, points, strict=True):
+                        exact = exact_long_only_minimum(covariance, returns, target)
+                        self.assert_weights(point.weights, exact, places=8)
+                        self.assertEqual(point.efficient, Fraction(target) >= boundary)
+
+    def test_an_unbounded_target_matches_its_exact_linear_system(self) -> None:
+        generator = random.Random(85)  # noqa: S311 - reproducible fixture, not cryptography
+        for lowest, highest in ((0.01, 0.03), (0.01, 0.40)):
+            for case in range(40):
+                covariance, returns = random_three_assets(generator, lowest, highest)
+                target = generator.uniform(-0.10, 0.20)
+                exact = exact_equality_minimum(
+                    covariance,
+                    range(3),
+                    [
+                        ([Fraction(1)] * 3, Fraction(1)),
+                        ([Fraction(value) for value in returns], Fraction(target)),
+                    ],
+                )
+                with self.subTest(lowest=lowest, highest=highest, case=case):
+                    assert exact is not None
+                    (point,) = efficient_frontier(returns, covariance, (target,))
+                    self.assert_weights(point.weights, exact, places=8)
+
+    def test_a_near_cash_asset_beside_ordinary_ones(self) -> None:
+        # Annual volatilities from 0.01% down to 0.0001% beside 11% to
+        # 36%. A scale per asset in the linear system loses digits here.
+        returns = (0.028, 0.028, 0.023, 0.021)
+        for cash in (1e-4, 1e-5, 1e-6):
+            covariance = daily_covariance(
+                (cash, 0.11, 0.24, 0.36), (-0.07, 0.09, -0.1, 0.6, 0.6, 0.6)
+            )
+            for target in (0.02, 0.022, 0.026, 0.028, 0.03, 0.05):
+                exact = exact_equality_minimum(
+                    covariance,
+                    range(4),
+                    [
+                        ([Fraction(1)] * 4, Fraction(1)),
+                        ([Fraction(value) for value in returns], Fraction(target)),
+                    ],
+                )
+                with self.subTest(cash=cash, target=target, long_only=False):
+                    assert exact is not None
+                    (point,) = efficient_frontier(returns, covariance, (target,))
+                    self.assert_weights(point.weights, exact, places=12)
+                if min(returns) <= target <= max(returns):
+                    with self.subTest(cash=cash, target=target, long_only=True):
+                        (point,) = efficient_frontier(
+                            returns, covariance, (target,), long_only=True
+                        )
+                        exact = exact_long_only_minimum(covariance, returns, target)
+                        self.assert_weights(point.weights, exact, places=12)
+
+    def test_a_tiny_weight_in_a_volatile_asset_is_solved(self) -> None:
+        # The minimum is nearly all in the assets at 0.01% or 0.02%. The
+        # others hold 3e-6 to 3e-4 each. Rounding of 1e-16 in such a
+        # weight, times its variance, is enough to fail the check.
+        cases = (
+            ((0.2, 0.0001, 0.8), (-0.7, 0.3, -0.6)),
+            ((0.8, 0.4, 0.0002), (-0.2, -0.6, -0.2)),
+            ((0.8, 0.4, 0.0001, 0.0001), (0.4, -0.2, 0.0, -0.1, -0.3, -0.8)),
+        )
+        for volatilities, correlations in cases:
+            covariance = daily_covariance(volatilities, correlations)
+            with self.subTest(volatilities=volatilities):
+                weights = minimum_variance_portfolio(covariance, long_only=True)
+                self.assert_weights(weights, exact_long_only_minimum(covariance), places=12)
+
+    def test_an_unbounded_target_needs_no_iterative_solver(self) -> None:
+        with mock.patch.object(frontier, "_solve_qp", side_effect=AssertionError("called")):
+            (point,) = efficient_frontier(MU_THREE, SIGMA_THREE, (0.05,))
+        self.assert_weights(point.weights, (989 / 1427, 803 / 2854, 73 / 2854), places=12)
+
+    def test_a_feasible_answer_that_is_not_the_minimum_is_refused(self) -> None:
+        # Both are portfolios that meet their constraints. The second
+        # returns 0.05 without its third asset.
+        with (
+            mock.patch.object(frontier, "_solve_qp", return_value=np.array([0.5, 0.5])),
+            self.assertRaisesRegex(ValueError, "not the minimum"),
+        ):
+            minimum_variance_portfolio(SIGMA, long_only=True)
+        minimum = np.array(minimum_variance_portfolio(SIGMA_THREE, long_only=True))
+        with (
+            mock.patch.object(
+                frontier, "_solve_qp", side_effect=(minimum, np.array([1.0, 0.0, 0.0]))
+            ),
+            self.assertRaisesRegex(ValueError, "not the minimum"),
+        ):
+            efficient_frontier(MU_THREE, SIGMA_THREE, (0.05,), long_only=True)
+
+    def test_the_check_refuses_at_its_stated_tolerance(self) -> None:
+        # Moving d from A to B leaves the first-order condition short by
+        # 0.0003 d, against a variance of 7/22000: 0.943 d as a fraction.
+        # The stated tolerance is 1e-10.
+        for shift, refused in ((1e-11, False), (5e-11, False), (2e-10, True), (1e-6, True)):
+            for factor in (1e-4, 1.0):
+                answer = np.array([8 / 11 - shift, 3 / 11 + shift])
+                with (
+                    self.subTest(shift=shift, factor=factor),
+                    mock.patch.object(frontier, "_solve_qp", return_value=answer),
+                ):
+                    if refused:
+                        with self.assertRaisesRegex(ValueError, "not the minimum"):
+                            minimum_variance_portfolio(scaled(SIGMA, factor), long_only=True)
+                    else:
+                        minimum_variance_portfolio(scaled(SIGMA, factor), long_only=True)
+
+    def test_an_edge_shared_by_two_assets_is_minimized_between_them(self) -> None:
+        # At the highest return the second and third asset are the choice
+        # left. Their covariance [[9, 1], [1, 16]]e-4 gives (15/23, 8/23).
+        for factor in (1e-4, 1.0):
+            with self.subTest(factor=factor):
+                (point,) = efficient_frontier(
+                    (0.05, 0.10, 0.10), scaled(SIGMA_THREE, factor), (0.10,), long_only=True
+                )
+                self.assertEqual(point.weights[0], 0.0)
+                self.assert_weights(point.weights, (0.0, 15 / 23, 8 / 23), places=12)
+
+    def test_an_edge_held_by_one_asset_is_that_asset(self) -> None:
+        for target, expected in ((-0.50, (0.0, 0.0, 1.0)), (0.10, (0.0, 1.0, 0.0))):
+            (point,) = efficient_frontier(MU_THREE, SIGMA_THREE, (target,), long_only=True)
+            self.assertEqual(point.weights, expected)
+
+    def test_equal_expected_returns_give_the_minimum_variance_portfolio(self) -> None:
+        exact = exact_long_only_minimum(SIGMA_THREE)
+        for factor in (1e-4, 1.0):
+            for long_only in (False, True):
+                with self.subTest(factor=factor, long_only=long_only):
+                    (point,) = efficient_frontier(
+                        (0.07, 0.07, 0.07),
+                        scaled(SIGMA_THREE, factor),
+                        (0.07,),
+                        long_only=long_only,
+                    )
+                    self.assert_weights(point.weights, exact, places=12)
+                    self.assertTrue(point.efficient)
+
+    def test_a_near_singular_hedge_is_still_solved(self) -> None:
+        # Volatilities 2% and 3% a day at correlation -(1 - 1e-9). The
+        # hedge (0.6, 0.4) leaves a variance near 3e-13, so rounding in
+        # the covariances is large beside it. It must not be refused.
+        cross = -0.0006 * (1.0 - 1e-9)
+        covariance = ((0.0004, cross), (cross, 0.0009))
+        self.assert_weights(
+            minimum_variance_portfolio(covariance, long_only=True), (0.6, 0.4), places=6
+        )
+        (point,) = efficient_frontier(MU, covariance, (0.08,), long_only=True)
+        self.assert_weights(point.weights, (0.4, 0.6), places=12)
+        self.assertIsNotNone(point.conditioning_warning)
+
+    def test_an_indefinite_covariance_is_refused_at_a_small_scale_too(self) -> None:
+        # The first-order conditions prove a minimum when the matrix is
+        # positive definite. At this scale the negative eigenvalue is
+        # above the absolute floor of the shared validation.
+        bad = scaled(((0.0001, 0.0004), (0.0004, 0.0009)), 1e-8)
+        for long_only in (False, True):
+            with (
+                self.subTest(long_only=long_only),
+                self.assertRaisesRegex(ValueError, "not positive definite"),
+            ):
+                efficient_frontier(MU, bad, (0.08,), long_only=long_only)
 
 
 class ValidationTests(unittest.TestCase):
