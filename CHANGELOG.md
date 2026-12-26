@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Files for each release from the next one on: the package, its source archive,
+  the list of its dependencies (SBOM), and checksums. CI builds them from the tag
+  and signs where they come from. `docs/releases.md` says how to install and
+  check a release.
+
 ## [0.2.1] - 2026-12-26
 
 Two results could be wrong: the CVaR at 90% or 80%, and a point of the
