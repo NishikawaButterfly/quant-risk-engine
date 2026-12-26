@@ -24,10 +24,23 @@ the sum-to-one constraint alone, the Lagrangian condition is
 implementation calls :func:`numpy.linalg.solve` on that linear system
 rather than forming ``Σ⁻¹`` explicitly: an explicit inverse costs more,
 loses accuracy roughly with the square of the matrix's condition
-number, and is never needed when only ``Σ⁻¹1`` is wanted. Everything
-without a closed form — long-only bounds, target-return equality — goes
-to SciPy's SLSQP, and the solver's answer is validated (success flag,
-constraint residuals, bounds) rather than trusted.
+number, and is never needed when only ``Σ⁻¹1`` is wanted.
+
+A target return without bounds is a linear system too. Two equality
+constraints leave the Lagrange conditions ``Σw = λ1 + νμ``,
+``1'w = 1`` and ``μ'w = target``, solved together (Boyd and
+Vandenberghe, *Convex Optimization*, section 10.1.1). The matrix is
+divided by its largest variance first, so the size of the variances
+does not matter, and the solution is refined once.
+
+Long-only bounds need a search for the assets to hold. An active-set
+method (Nocedal and Wright, *Numerical Optimization*, section 16.5)
+solves the same linear system on the held assets, drops those that
+would go short, and adds assets while the first-order condition says
+the variance can still fall. The answer is then checked: it must sum
+to one, meet the target, hold no short position, and satisfy the
+first-order condition of the minimum within
+:data:`OPTIMALITY_TOLERANCE`. An answer that fails is refused.
 
 A target-return sweep is not the efficient frontier by itself. Targets
 below the minimum-variance return produce dominated portfolios — same
@@ -57,7 +70,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import numpy.typing as npt
-from scipy.optimize import minimize
 
 from quantrisk._validation import require_finite_numbers
 from quantrisk.metrics import TRADING_DAYS_PER_YEAR
@@ -69,11 +81,16 @@ from quantrisk.portfolio import (
 )
 from quantrisk.series import PriceSeries
 
-#: Absolute tolerance on the solver's constraint residuals and bound
-#: violations. SLSQP satisfies equality constraints far more tightly in
-#: practice; anything past this tolerance means the result is not a
-#: portfolio and is rejected rather than returned.
+#: Absolute tolerance on the weight sum and on the attained return, and
+#: on the comparison behind the ``efficient`` flag. An answer past it
+#: does not meet its constraints and is rejected.
 SOLVER_TOLERANCE = 1e-8
+
+#: Tolerance on the first-order condition of a long-only minimum, as a
+#: fraction of the portfolio's variance. An answer within it has a
+#: volatility at most about this fraction above the minimum. Being a
+#: fraction, it does not depend on the size of the variances.
+OPTIMALITY_TOLERANCE = 1e-10
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +133,10 @@ def _solvable_covariance(
     :data:`~quantrisk.portfolio.CONDITION_NUMBER_REFUSE_LIMIT`
     amplifies relative input noise by that factor, so the weights it
     would produce are noise presented as precision, and refusing beats
-    returning them.
+    returning them. The matrix must also be positive definite: without
+    that the first-order conditions do not prove a minimum. The shared
+    validation has an absolute floor, which a small indefinite matrix
+    can pass.
     """
 
     diagnostics = validate_covariance(covariance)
@@ -127,6 +147,11 @@ def _solvable_covariance(
             f"{CONDITION_NUMBER_REFUSE_LIMIT:.0e}, so solved weights would amplify "
             "relative input noise by that factor; remove the redundant asset or "
             "shrink the covariance estimate"
+        )
+    if diagnostics.smallest_eigenvalue <= 0.0:
+        raise ValueError(
+            "covariance matrix is not positive definite: its smallest eigenvalue is "
+            f"{diagnostics.smallest_eigenvalue!r}, so it has no minimum-variance portfolio"
         )
     matrix = np.array([tuple(row) for row in covariance], dtype=np.float64)
     return matrix, diagnostics
@@ -158,58 +183,162 @@ def _annualized_volatility(
     return math.sqrt(max(variance, 0.0) * TRADING_DAYS_PER_YEAR)
 
 
-def _validated_weights(
-    raw: npt.NDArray[np.float64], *, long_only: bool
+def _equality_minimum(
+    matrix: npt.NDArray[np.float64], mu: npt.NDArray[np.float64], target: float
 ) -> npt.NDArray[np.float64]:
-    """Check solver output against the constraints, then tidy it.
+    """Minimize ``w'Σw`` under ``1'w = 1`` and ``μ'w = target``, without bounds.
 
-    The weight sum must be one and, long-only, no weight may sit more
-    than :data:`SOLVER_TOLERANCE` below zero. Long-only weights within
-    the tolerance of zero are float dust from an active bound: they
-    snap to exactly zero and the vector is renormalized, so an excluded
-    asset reads as excluded rather than as ``1e-17`` of the portfolio.
+    The Lagrange conditions are one linear system. The matrix is divided
+    by its largest variance and the returns are mapped to [0, 1]. When
+    every expected return is the same, the return constraint repeats the
+    budget and is left out.
+
+    A step of iterative refinement follows the solve (Higham, *Accuracy
+    and Stability of Numerical Algorithms*, chapter 12). Beside a
+    near-cash asset a volatile one can have a tiny weight, and its large
+    variance magnifies a rounding error there.
     """
 
-    if abs(float(raw.sum()) - 1.0) > SOLVER_TOLERANCE:
-        raise ValueError(f"solver weights sum to {float(raw.sum())!r}, not 1")
-    if not long_only:
-        return raw
-    lowest = float(raw.min())
-    if lowest < -SOLVER_TOLERANCE:
-        raise ValueError(f"solver produced a negative long-only weight {lowest!r}")
-    snapped = np.where(raw < SOLVER_TOLERANCE, 0.0, raw)
-    return snapped / float(snapped.sum())
+    rows = [np.ones(len(mu), dtype=np.float64)]
+    levels = [1.0]
+    lowest = float(mu.min())
+    spread = float(mu.max()) - lowest
+    if spread > 0.0:
+        rows.append((mu - lowest) / spread)
+        levels.append((target - lowest) / spread)
+    constraints = np.array(rows)
+    system = np.block(
+        [
+            [matrix / np.diag(matrix).max(), constraints.T],
+            [constraints, np.zeros((len(rows), len(rows)))],
+        ]
+    )
+    known = np.concatenate([np.zeros(len(mu)), levels])
+    solution = np.linalg.solve(system, known)
+    solution = solution + np.linalg.solve(system, known - system @ solution)
+    return np.asarray(solution[: len(mu)], dtype=np.float64)
+
+
+def _least_exposed_mix(
+    gradient: npt.NDArray[np.float64], mu: npt.NDArray[np.float64], target: float
+) -> npt.NDArray[np.float64]:
+    """The long-only portfolio returning ``target`` with the lowest ``gradient'x``.
+
+    A linear function under two equality constraints and ``x ≥ 0`` has
+    its lowest value at a mix of at most two assets, one returning no
+    more than the target and one no less, so trying the pairs suffices.
+    """
+
+    below = np.flatnonzero(mu <= target)
+    above = np.flatnonzero(mu >= target)
+    spread = mu[above][None, :] - mu[below][:, None]
+    share = np.divide(
+        target - mu[below][:, None], spread, out=np.zeros_like(spread), where=spread > 0.0
+    )
+    values = (1.0 - share) * gradient[below][:, None] + share * gradient[above][None, :]
+    row, column = np.unravel_index(int(values.argmin()), values.shape)
+    mix = np.zeros(len(mu), dtype=np.float64)
+    mix[below[row]] = 1.0 - share[row, column]
+    mix[above[column]] += share[row, column]
+    return mix
+
+
+def _first_order_excess(
+    matrix: npt.NDArray[np.float64],
+    weights: npt.NDArray[np.float64],
+    better: npt.NDArray[np.float64],
+) -> float:
+    """How far ``weights`` miss the first-order condition, as a variance fraction.
+
+    ``better`` is the :func:`_least_exposed_mix` for the gradient
+    ``Σw``. At the minimum no portfolio ``x`` that meets the constraints
+    has ``(Σw)'x`` below ``w'Σw`` (Boyd and Vandenberghe, section
+    4.2.3). The excess is that shortfall over ``w'Σw``. What rounding in
+    the products can account for is taken off first: it matters in a
+    near-perfect hedge, whose variance is tiny beside its covariances.
+    """
+
+    gradient = matrix @ weights
+    variance = float(weights @ gradient)
+    rounding = (
+        4.0
+        * len(weights)
+        * float(np.finfo(np.float64).eps)
+        * float((np.abs(matrix) @ weights).max())
+    )
+    return (variance - float(better @ gradient) - rounding) / variance
 
 
 def _solve_qp(
-    matrix: npt.NDArray[np.float64],
-    initial: npt.NDArray[np.float64],
-    constraints: list[dict[str, object]],
-    *,
-    long_only: bool,
+    matrix: npt.NDArray[np.float64], mu: npt.NDArray[np.float64], target: float
 ) -> npt.NDArray[np.float64]:
-    """Minimize ``w'Σw`` under the given equality constraints with SLSQP."""
+    """Search for the long-only minimum of ``w'Σw`` at a target return.
 
-    result = minimize(
-        lambda weights: float(weights @ matrix @ weights),
-        initial,
-        jac=lambda weights: 2.0 * (matrix @ weights),
-        method="SLSQP",
-        bounds=[(0.0, 1.0)] * len(initial) if long_only else None,
-        constraints=constraints,
-        options={"ftol": 1e-14, "maxiter": 500},
-    )
-    if not result.success:
-        raise ValueError(f"SLSQP did not converge: {result.message}")
-    return _validated_weights(np.asarray(result.x, dtype=np.float64), long_only=long_only)
+    A primal active-set method. Each round moves toward the mix that
+    the first-order condition prefers, then solves the equality problem
+    on the held assets, stepping to the nearest bound and dropping the
+    asset there for as long as the solution would short one. The
+    variance falls from round to round, so no set of held assets comes
+    back and the search ends. The round limit is a safeguard: the
+    caller checks the answer either way.
+    """
+
+    size = len(mu)
+    weights = _least_exposed_mix(np.diag(matrix), mu, target)
+    for _ in range(100 + 10 * size):
+        gradient = matrix @ weights
+        better = _least_exposed_mix(gradient, mu, target)
+        if _first_order_excess(matrix, weights, better) <= OPTIMALITY_TOLERANCE:
+            break
+        move = better - weights
+        fall = -float(move @ gradient)
+        weights = weights + min(1.0, fall / float(move @ matrix @ move)) * move
+        while True:
+            held = weights > 0.0
+            solution = np.zeros(size, dtype=np.float64)
+            solution[held] = _equality_minimum(matrix[np.ix_(held, held)], mu[held], target)
+            short = np.flatnonzero(solution < 0.0)
+            if not len(short):
+                weights = solution
+                break
+            steps = weights[short] / (weights[short] - solution[short])
+            weights = weights + float(steps.min()) * (solution - weights)
+            weights[short[int(steps.argmin())]] = 0.0
+            weights = np.maximum(weights, 0.0)
+    return weights
 
 
-def _sum_to_one_constraint(size: int) -> dict[str, object]:
-    return {
-        "type": "eq",
-        "fun": lambda weights: float(weights.sum() - 1.0),
-        "jac": lambda weights: np.ones(size, dtype=np.float64),
-    }
+def _check_portfolio(
+    weights: npt.NDArray[np.float64], mu: npt.NDArray[np.float64], target: float
+) -> None:
+    """Refuse weights that miss the budget or the target return."""
+
+    total = float(weights.sum())
+    if abs(total - 1.0) > SOLVER_TOLERANCE:
+        raise ValueError(f"solver weights sum to {total!r}, not 1")
+    missed = float(weights @ mu) - target
+    if abs(missed) > SOLVER_TOLERANCE:
+        raise ValueError(f"solver missed the target return {target} by {missed!r}")
+
+
+def _long_only_weights(
+    matrix: npt.NDArray[np.float64], mu: npt.NDArray[np.float64], target: float
+) -> npt.NDArray[np.float64]:
+    """The long-only minimum at a target return, checked before it is returned."""
+
+    weights = _solve_qp(matrix, mu, target)
+    _check_portfolio(weights, mu, target)
+    lowest = float(weights.min())
+    if lowest < 0.0:
+        raise ValueError(f"solver produced a negative long-only weight {lowest!r}")
+    better = _least_exposed_mix(matrix @ weights, mu, target)
+    excess = _first_order_excess(matrix, weights, better)
+    if excess > OPTIMALITY_TOLERANCE:
+        raise ValueError(
+            "solver answer is not the minimum: it misses the first-order condition by "
+            f"{excess:.3e} of its variance, above the tolerance {OPTIMALITY_TOLERANCE:.0e}"
+        )
+    return weights
 
 
 def annualized_mean_returns(aligned_series: Sequence[PriceSeries]) -> tuple[float, ...]:
@@ -245,12 +374,12 @@ def minimum_variance_portfolio(
     ``Σx = 1`` rescaled to sum to one. That system goes through
     :func:`numpy.linalg.solve` — never an explicit inverse, which costs
     more and amplifies conditioning error for no benefit. With
-    ``long_only=True`` there is no closed form and SLSQP minimizes the
-    same quadratic under bounds; the solver result is validated, not
-    trusted. A singular or near-singular matrix (a redundant asset) has
-    no meaningful answer and is refused at entry by the conditioning
-    gate; callers wanting the diagnosis itself should use
-    :func:`~quantrisk.portfolio.validate_covariance`, since this
+    ``long_only=True`` an active-set search minimizes the same quadratic
+    under bounds, and its answer is checked against the first-order
+    condition of the minimum. A singular or near-singular matrix (a
+    redundant asset) has no meaningful answer and is refused at entry by
+    the conditioning gate; callers wanting the diagnosis itself should
+    use :func:`~quantrisk.portfolio.validate_covariance`, since this
     function's return type is the bare weights tuple.
     """
 
@@ -272,8 +401,8 @@ def _minimum_variance_weights(
 
     size = len(matrix)
     if long_only:
-        initial = np.full(size, 1.0 / size)
-        return _solve_qp(matrix, initial, [_sum_to_one_constraint(size)], long_only=True)
+        # With every return at the target, only the budget is left.
+        return _long_only_weights(matrix, np.zeros(size, dtype=np.float64), 0.0)
     # Defense in depth: the eigenvalue validation and the conditioning
     # gate already reject singular and indefinite matrices at entry, so
     # these two guards should be unreachable; they stay because the
@@ -311,24 +440,6 @@ def _check_targets_reachable(
             )
 
 
-def _frontier_initial(mu: npt.NDArray[np.float64], target: float) -> npt.NDArray[np.float64]:
-    """A start satisfying both equality constraints exactly.
-
-    Interpolate (or, unconstrained, extrapolate) between the lowest- and
-    highest-return assets; for a long-only-reachable target the start is
-    feasible for the bounds too.
-    """
-
-    lowest = int(np.argmin(mu))
-    highest = int(np.argmax(mu))
-    spread = float(mu[highest] - mu[lowest])
-    fraction = (target - float(mu[lowest])) / spread if spread > 0.0 else 0.0
-    initial = np.zeros(len(mu), dtype=np.float64)
-    initial[lowest] = 1.0 - fraction
-    initial[highest] += fraction
-    return initial
-
-
 def efficient_frontier(
     expected_returns: Sequence[float],
     covariance: Sequence[Sequence[float]],
@@ -343,12 +454,13 @@ def efficient_frontier(
     while ``covariance`` is the daily matrix from
     :func:`~quantrisk.portfolio.covariance_matrix`; the reported
     volatility is annualized inside with the 252-day convention. Each
-    target return becomes one SLSQP problem: minimize ``w'Σw`` under
-    ``1'w = 1`` and ``μ'w = target``, plus ``0 ≤ w ≤ 1`` when
-    ``long_only``. Long-only, a target outside the range of asset
-    expected returns is unreachable and rejected up front; without
-    bounds any target is reachable through leverage unless every asset
-    has the same expected return, in which case only that value is.
+    point minimizes ``w'Σw`` under ``1'w = 1`` and ``μ'w = target``,
+    from one linear system without bounds and by a checked active-set
+    search with ``w ≥ 0`` when ``long_only``. Long-only, a target
+    outside the range of asset expected returns is unreachable and
+    rejected up front; without bounds any target is reachable through
+    leverage unless every asset has the same expected return, in which
+    case only that value is.
 
     The sweep answers every requested target, and not every requested
     target is efficient. Volatility along the returned points falls
@@ -379,27 +491,14 @@ def efficient_frontier(
     # against the long-only minimum, which can differ from the
     # unconstrained one when the latter holds short positions.
     minimum_variance_return = float(_minimum_variance_weights(matrix, long_only=long_only) @ mu)
-    # With every expected return equal, the (already validated) return
-    # constraint is the budget constraint scaled — a redundant row that
-    # stalls SLSQP — so it is dropped rather than handed to the solver.
-    degenerate = float(mu.min()) == float(mu.max())
     points = []
     for target in targets:
-        constraints = [_sum_to_one_constraint(len(matrix))]
-        if not degenerate:
-            constraints.append(
-                {
-                    "type": "eq",
-                    "fun": lambda weights, level=target: float(weights @ mu - level),
-                    "jac": lambda weights: mu,
-                }
-            )
-        weights = _solve_qp(
-            matrix, _frontier_initial(mu, target), constraints, long_only=long_only
-        )
+        if long_only:
+            weights = _long_only_weights(matrix, mu, target)
+        else:
+            weights = _equality_minimum(matrix, mu, target)
+            _check_portfolio(weights, mu, target)
         attained = float(weights @ mu)
-        if abs(attained - target) > SOLVER_TOLERANCE:
-            raise ValueError(f"solver missed the target return {target} by {attained - target!r}")
         points.append(
             FrontierPoint(
                 weights=tuple(float(value) for value in weights),

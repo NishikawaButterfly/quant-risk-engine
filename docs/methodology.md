@@ -501,11 +501,76 @@ w'Sw = 0.16 × 0.0004 + 2 × 0.24 × 0.0001 + 0.36 × 0.0009
 vol  = sqrt(0.000436 × 252) = sqrt(0.109872) = 0.331469
 ```
 
-The tests assert every digit of both portfolios against the solver's
-output. With three or more assets the constraints stop pinning the
-weights and the quadratic program does real work; SLSQP solves it, and
-its answer is validated — success flag, weight-sum and target-return
-residuals within 1e-8, no long-only weight below zero — never trusted.
+The tests assert every digit of both portfolios against the engine's
+output.
+
+With three or more assets the constraints stop pinning the weights.
+Without bounds the minimum is still one linear system, the Lagrange
+conditions `Sw = λ1 + νμ` with the two constraints (Boyd and
+Vandenberghe, *Convex Optimization*, section 10.1.1). Take a third
+asset with expected return −0.50 and target 0.05:
+
+```text
+    | 0.0004   0.0001  0.00005 |
+S = | 0.0001   0.0009  0.0001  |     μ = (0.05, 0.10, −0.50)
+    | 0.00005  0.0001  0.0016  |
+
+w = (989/1427, 803/2854, 73/2854) = (0.693062, 0.281359, 0.025578)
+```
+
+No weight is negative, so the long-only answer is the same portfolio.
+The engine divides `S` by its largest variance, solves the system, and
+refines the solution once (Higham, *Accuracy and Stability of Numerical
+Algorithms*, chapter 12). The refinement matters when a near-cash asset
+sits beside volatile ones: the volatile weights can be tiny, and their
+variances magnify a rounding error there.
+
+When every asset has the same expected return, the return constraint
+repeats the budget and is left out; the point is then the
+minimum-variance portfolio. Expected returns that are nearly equal can
+call for very large long and short positions. The answer is refused if
+its weights miss the budget or the target by more than 1e-8.
+
+### Long-only: how the minimum is found and checked
+
+With `w ≥ 0` the engine has to find which assets to hold. It uses an
+active-set method (Nocedal and Wright, *Numerical Optimization*,
+section 16.5): solve the linear system above on the held assets, drop
+an asset that would go short, and add assets while the variance can
+still fall. The answer is then checked, and refused if a check fails:
+
+- The weights sum to one and return the target, each within 1e-8.
+- No weight is negative.
+- It is the minimum. The gradient of half the variance is `g = Sw`. At
+  the minimum, no long-only portfolio `x` with the same target (or with
+  any return, for the minimum-variance portfolio) has `g'x` below
+  `g'w`, which equals the variance (Boyd and Vandenberghe, section
+  4.2.3). The lowest `g'x` belongs to a mix of at most two assets, so
+  the engine tries every pair. The shortfall
+  `(g'w − min g'x) / w'Sw` must be at most 1e-10.
+
+That condition proves the minimum because the covariance is positive
+definite, which the frontier functions require. A shortfall of 1e-10
+means a volatility at most about one part in 1e10 above the minimum.
+Rounding in the products is taken off the shortfall first. It matters
+in a near-perfect hedge, whose variance is tiny beside its
+covariances.
+
+On the two-asset fixture the equal-weight portfolio fails the check:
+
+```text
+g = S (0.5, 0.5) = (0.00025, 0.0005)        g'w = 0.000375
+(0.000375 − 0.00025) / 0.000375 = 1/3
+```
+
+The shortfall is a fraction of the variance, so multiplying `S` by a
+positive constant leaves it alone up to rounding, and the weights and
+`efficient` flags with it.
+
+At the edges of the reachable range, long-only, the choice is among
+the assets with that expected return. One such asset gets all the
+weight. If several share it, the point is the minimum-variance mix of
+those.
 
 ### Reachability, shape, and the dominated branch
 
@@ -588,7 +653,9 @@ asymmetric about what they protect:
   message instead of solving. At that conditioning fewer than four
   significant digits survive the solve, so the "weights" would be
   noise formatted as precision; an error the caller sees beats a
-  confident number nobody can trust. The portfolio's own methods
+  confident number nobody can trust. They also refuse a matrix whose
+  smallest eigenvalue is zero or negative at any scale, since the floor
+  above is absolute for small matrices. The portfolio's own methods
   (volatility, risk contributions, diversification) never refuse on
   conditioning, because quadratic forms like `w'Sw` involve no
   inverse and do not amplify error this way — for them the condition
