@@ -28,6 +28,7 @@ quantrisk = "quantrisk.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/NishikawaButterfly/quant-risk-engine"
+Changelog = "https://github.com/NishikawaButterfly/quant-risk-engine/blob/main/CHANGELOG.md"
 Issues = "https://github.com/NishikawaButterfly/quant-risk-engine/issues"
 
 [tool.setuptools.packages.find]

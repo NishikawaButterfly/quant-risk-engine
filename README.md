@@ -95,6 +95,8 @@ the issues: a block bootstrap that preserves short-range dependence,
 and an interest convention for backtest cash are the known candidates.
 Nothing else is claimed.
 
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each release.
+
 ## Usage
 
 Install the package and point the CLI at a spec file:
