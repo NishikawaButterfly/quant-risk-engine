@@ -262,15 +262,29 @@ exclude the boundary:                mean(-0.03)        = -0.030   CVaR = 0.030
 Acerbi-Tasche tail expectation:      (0.03 + 0.25 * 0.02) / 1.25   CVaR = 0.028
 ```
 
-This engine reports 0.025, and the test suite asserts these digits on
-fixtures where the conventions disagree. A reader comparing our
-figures against another library should expect the CVaR to differ
-whenever `(1 − c) × n` is not an integer — many implementations
-average a rounded count of worst observations (⌊(1 − c) × n⌋ or
-⌈(1 − c) × n⌉) or weight the boundary observation fractionally, and
-R alone offers nine quantile types — while the VaR itself matches any
-library using type 7 and differs in the last interpolation step
-otherwise.
+The rank decides which returns are in the tail, not a comparison with
+the interpolated quantile. Most confidences have no exact
+floating-point value: `1.0 - 0.9` is 0.09999999999999998, so the 90%
+rank of eleven returns comes out just below 1. A rank no further from a
+whole number than such rounding can put it counts as that whole number,
+and the return at that rank stays in the average, with any other of the
+same value:
+
+```text
+sorted: -0.05, -0.03, -0.01, 0, 0.01, 0.01, 0.01, 0.02, 0.02, 0.03, 0.04
+90%: rank = 0.1 * 10 = 1   VaR = 0.03   CVaR = -mean(-0.05, -0.03)        = 0.04
+80%: rank = 0.2 * 10 = 2   VaR = 0.01   CVaR = -mean(-0.05, -0.03, -0.01) = 0.03
+```
+
+On the five-return fixture this engine reports 0.025, and the test
+suite asserts these digits on fixtures where the conventions disagree.
+A reader comparing our figures against another library should expect
+the CVaR to differ whenever `(1 − c) × n` is not an integer — many
+implementations average a rounded count of worst observations
+(⌊(1 − c) × n⌋ or ⌈(1 − c) × n⌉) or weight the boundary observation
+fractionally, and R alone offers nine quantile types — while the VaR
+itself matches any library using type 7 and differs in the last
+interpolation step otherwise.
 
 ## Parametric (normal) VaR
 

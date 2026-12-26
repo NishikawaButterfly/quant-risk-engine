@@ -19,6 +19,7 @@ non-finite values are rejected with the offending parameter named.
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -163,23 +164,38 @@ def max_drawdown(series: PriceSeries) -> Drawdown:
     return worst
 
 
-def _interpolated_percentile(sorted_values: tuple[float, ...], level: float) -> float:
+def _interpolated_percentile(sorted_values: tuple[float, ...], rank: float) -> float:
     """Percentile with linear interpolation between closest ranks.
 
-    The sorted values take ranks 0 through n - 1; the target rank for
-    fraction ``level`` is ``level * (n - 1)``, and a fractional rank
-    interpolates linearly between its two neighbours. This is
-    Hyndman and Fan's type 7 — the convention NumPy calls ``linear``
-    and applies by default.
+    The sorted values take ranks 0 through n - 1, and a fractional rank
+    interpolates linearly between its two neighbours. With the target
+    rank ``level * (n - 1)`` this is Hyndman and Fan's type 7 — the
+    convention NumPy calls ``linear`` and applies by default.
     """
 
-    rank = level * (len(sorted_values) - 1)
     lower = math.floor(rank)
     upper = math.ceil(rank)
     if lower == upper:
         return sorted_values[lower]
     fraction = rank - lower
     return sorted_values[lower] + fraction * (sorted_values[upper] - sorted_values[lower])
+
+
+def _tail_rank(count: int, confidence: float) -> float:
+    """Target rank ``(1 - c) * (n - 1)``, whole where only rounding hides it.
+
+    Most confidences have no exact float: ``1.0 - 0.9`` is
+    0.09999999999999998, which would leave the rank of eleven returns
+    just below 1 and the return at rank 1 out of the tail. A rank no
+    further from a whole number than such rounding can put it, at most
+    the machine epsilon times ``n - 1``, is taken as that number.
+    """
+
+    rank = (1.0 - confidence) * (count - 1)
+    whole = round(rank)
+    if abs(rank - whole) <= sys.float_info.epsilon * (count - 1):
+        return float(whole)
+    return rank
 
 
 def historical_var(returns: Sequence[float], confidence: float) -> float:
@@ -197,7 +213,7 @@ def historical_var(returns: Sequence[float], confidence: float) -> float:
 
     values = _validate_returns(returns)
     level = _validate_confidence(confidence)
-    return -_interpolated_percentile(tuple(sorted(values)), 1.0 - level)
+    return -_interpolated_percentile(tuple(sorted(values)), _tail_rank(len(values), level))
 
 
 def historical_cvar(returns: Sequence[float], confidence: float) -> float:
@@ -205,21 +221,22 @@ def historical_cvar(returns: Sequence[float], confidence: float) -> float:
 
     A discrete tail average: the negated plain mean of every observed
     return at or below the ``(1 - c)`` Hyndman-Fan type 7 percentile —
-    the same quantile :func:`historical_var` negates. Boundary rule:
-    when the target rank lands exactly on an order statistic, that
-    boundary observation is included in the average; no fractional
-    weight is applied inside the tail (this is not the Acerbi-Tasche
-    interpolated tail expectation). At least the worst observation
-    always qualifies, and the result is never below the historical VaR
-    at the same confidence. Sign convention: losses are positive, as in
-    :func:`historical_var`. Both conventions are stated under "VaR and
-    CVaR conventions" in ``docs/methodology.md``.
+    the same quantile :func:`historical_var` negates. These are the
+    returns up to the target rank, plus any tied with the last of them.
+    Boundary rule: when the target rank lands exactly on an order
+    statistic, that boundary observation is included in the average; no
+    fractional weight is applied inside the tail (this is not the
+    Acerbi-Tasche interpolated tail expectation). At least the worst
+    observation always qualifies, and the result is never below the
+    historical VaR at the same confidence. Sign convention: losses are
+    positive, as in :func:`historical_var`. Both conventions are stated
+    under "VaR and CVaR conventions" in ``docs/methodology.md``.
     """
 
     values = _validate_returns(returns)
     level = _validate_confidence(confidence)
-    threshold = _interpolated_percentile(tuple(sorted(values)), 1.0 - level)
-    tail = [value for value in values if value <= threshold]
+    boundary = sorted(values)[math.floor(_tail_rank(len(values), level))]
+    tail = [value for value in values if value <= boundary]
     return -sum(tail) / len(tail)
 
 
