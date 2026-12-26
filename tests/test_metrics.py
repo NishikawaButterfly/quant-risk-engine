@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import random
 import unittest
+from fractions import Fraction
 
 from quantrisk._validation import MIN_VOLATILITY
 from quantrisk.metrics import (
@@ -25,6 +26,22 @@ SERIES = PriceSeries(
     dates=("2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-12"),
     prices=(100.0, 102.0, 99.0, 101.0, 98.0, 100.0),
 )
+
+# Eleven returns, so that the target rank is whole at 90% (0.1 * 10 = 1) and at
+# 80% (0.2 * 10 = 2). Sorted: -0.05, -0.03, -0.01, 0, 0.01, 0.01, 0.01, 0.02,
+# 0.02, 0.03, 0.04.
+ELEVEN = (0.01, -0.05, 0.02, 0.0, 0.04, -0.01, 0.01, 0.03, -0.03, 0.02, 0.01)
+
+
+def exact_var_and_cvar(returns: tuple[float, ...], confidence: Fraction) -> tuple[float, float]:
+    """The documented VaR and CVaR, worked out without rounding."""
+
+    ordered = sorted(Fraction(value) for value in returns)
+    rank = (1 - confidence) * (len(ordered) - 1)
+    lower, upper = ordered[math.floor(rank)], ordered[math.ceil(rank)]
+    quantile = lower + (rank - math.floor(rank)) * (upper - lower)
+    tail = [value for value in ordered if value <= quantile]
+    return float(-quantile), float(-sum(tail, Fraction(0)) / len(tail))
 
 
 class HandTableTests(unittest.TestCase):
@@ -171,6 +188,66 @@ class TailBoundaryConventionTests(unittest.TestCase):
         self.assertAlmostEqual(value, 0.025, places=15)
         self.assertNotAlmostEqual(value, 0.030, places=9)
         self.assertNotAlmostEqual(value, 0.028, places=9)
+
+    def test_a_whole_rank_keeps_its_return_when_the_confidence_is_not_exact(self) -> None:
+        # 1.0 - 0.9 is 0.09999999999999998 and 1.0 - 0.8 is
+        # 0.19999999999999996, so both ranks come out a hair below the whole
+        # number. The tail is still the worst two returns at 90%,
+        # mean(-0.05, -0.03) = -0.04, and the worst three at 80%,
+        # mean(-0.05, -0.03, -0.01) = -0.03.
+        self.assertAlmostEqual(historical_cvar(ELEVEN, confidence=0.90), 0.04, places=15)
+        self.assertAlmostEqual(historical_cvar(ELEVEN, confidence=0.80), 0.03, places=15)
+        # At a whole rank the quantile is one of the returns, to the last bit.
+        self.assertEqual(historical_var(ELEVEN, confidence=0.90), 0.03)
+        self.assertEqual(historical_var(ELEVEN, confidence=0.80), 0.01)
+
+    def test_a_whole_rank_keeps_its_return_when_the_confidence_is_computed(self) -> None:
+        # Seven returns at five sixths: rank (1/6) * 6 = 1. Five sixths has no
+        # finite decimal either, so no spelling of it gives the whole rank.
+        returns = ELEVEN[:7]
+        self.assertAlmostEqual(historical_cvar(returns, confidence=5 / 6), 0.03, places=15)
+
+    def test_every_return_tied_with_the_boundary_enters_the_tail(self) -> None:
+        # Rank 1 at 90%, and three returns share the value at that rank:
+        # mean(-0.05, -0.03, -0.03, -0.03) = -0.035.
+        returns = (-0.03, 0.01, -0.05, 0.02, -0.03, 0.03, -0.03, 0.01, 0.0, 0.02, 0.04)
+        self.assertAlmostEqual(historical_cvar(returns, confidence=0.90), 0.035, places=15)
+
+    def test_a_rank_that_is_only_near_a_whole_number_is_not_rounded_to_it(self) -> None:
+        # Rounding cannot explain 1e-14: just above 90% the rank is below 1
+        # and the tail is -0.05 alone, just below it the tail is -0.05 and
+        # -0.03.
+        self.assertAlmostEqual(historical_cvar(ELEVEN, confidence=0.9 + 1e-14), 0.05, places=15)
+        self.assertAlmostEqual(historical_cvar(ELEVEN, confidence=0.9 - 1e-14), 0.04, places=15)
+
+    def test_a_return_one_bit_above_the_boundary_stays_out_of_the_tail(self) -> None:
+        # Rank 0.4 * 4 = 1.6, between -0.02 and the next float up. No float
+        # lies between those two and the quantile rounds to the upper one, but
+        # the tail is still the worst two returns: mean(-0.06, -0.02) = -0.04.
+        returns = (-0.02, 0.02, math.nextafter(-0.02, 0.0), -0.06, 0.01)
+        self.assertAlmostEqual(historical_cvar(returns, confidence=0.60), 0.04, places=15)
+
+    def test_var_and_cvar_match_exact_arithmetic_where_the_rank_is_whole(self) -> None:
+        # The confidence is given to the engine as a float and to the
+        # reference as a fraction, 0.9 and 9/10. Rounding the returns to four
+        # decimals leaves ties, at the boundary too.
+        rng = random.Random(20261226)  # noqa: S311 - reproducible fixture, not cryptography
+        levels = (
+            (0.75, Fraction(3, 4)),
+            (0.80, Fraction(4, 5)),
+            (0.90, Fraction(9, 10)),
+            (0.95, Fraction(19, 20)),
+            (0.975, Fraction(39, 40)),
+            (0.99, Fraction(99, 100)),
+        )
+        for confidence, exact in levels:
+            for multiple in (1, 2, 5, 25):
+                count = multiple * exact.denominator + 1
+                returns = tuple(round(rng.gauss(0.0, 0.01), 4) for _ in range(count))
+                with self.subTest(confidence=confidence, count=count):
+                    var, cvar = exact_var_and_cvar(returns, exact)
+                    self.assertAlmostEqual(historical_var(returns, confidence), var, places=15)
+                    self.assertAlmostEqual(historical_cvar(returns, confidence), cvar, places=15)
 
     def test_an_uneven_tail_is_cut_at_the_interpolated_quantile(self) -> None:
         # Six returns, sorted: -0.04, -0.02, -0.01, 0.01, 0.02, 0.03.
