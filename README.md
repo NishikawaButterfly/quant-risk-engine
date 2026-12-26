@@ -29,10 +29,11 @@ under stated conventions — that is the whole product.
   diversification benefit against the weighted sum of individual
   volatilities. Short positions are allowed and flagged, never hidden.
 - The efficient frontier: the unconstrained minimum-variance portfolio
-  in closed form via the normal equations (solved, never inverted),
-  SLSQP for long-only bounds and target-return sweeps with every solver
-  answer validated, and unreachable targets rejected with the reachable
-  range in the message. Each swept point is labeled `efficient` or
+  and target returns without bounds from their linear systems (solved,
+  never inverted), long-only portfolios from an active-set search whose
+  answer is checked against the first-order condition of the minimum,
+  and unreachable targets rejected with the reachable range in the
+  message. Each swept point is labeled `efficient` or
   dominated against the minimum-variance return under the same
   constraint set, so the dominated lower branch is never passed off as
   part of the efficient frontier. Expected returns must be supplied by
