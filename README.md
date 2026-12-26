@@ -95,7 +95,8 @@ the issues: a block bootstrap that preserves short-range dependence,
 and an interest convention for backtest cash are the known candidates.
 Nothing else is claimed.
 
-[CHANGELOG.md](CHANGELOG.md) lists what changed in each release.
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each release, and
+[docs/releases.md](docs/releases.md) says how to install and check one.
 
 ## Usage
 
