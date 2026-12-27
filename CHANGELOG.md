@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `quantrisk --version` prints the version that is installed.
 - Files for each release from the next one on: the package, its source archive,
   the list of its dependencies (SBOM), and checksums. CI builds them from the tag
   and signs where they come from. `docs/releases.md` says how to install and

@@ -6,6 +6,7 @@ whole portfolio analysis can be described, versioned, and rerun from a
 single file and the price data beside it. `quantrisk run` evaluates a
 spec and writes two artifacts; `quantrisk validate` proves the same
 spec would evaluate cleanly, without writing anything.
+`quantrisk --version` prints the version that is installed.
 
 ## The spec document
 
