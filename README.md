@@ -154,6 +154,11 @@ coverage report --fail-under=90
 sample data; the test suite fails if the committed CSV and the
 generator ever disagree.
 
+## Contributing
+
+[Contributing](CONTRIBUTING.md) says how to report a wrong result and how to propose a
+change.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
