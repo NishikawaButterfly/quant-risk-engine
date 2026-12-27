@@ -7,10 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
+The first release with files to install and to check. No result changes.
+
 ### Added
 
 - `quantrisk --version` prints the version that is installed.
-- Files for each release from the next one on: the package, its source archive,
+- Files for each release from this one on: the package, its source archive,
   the list of its dependencies (SBOM), and checksums. CI builds them from the tag
   and signs where they come from. `docs/releases.md` says how to install and
   check a release.
@@ -96,7 +100,8 @@ First tagged release.
 - The `quantrisk` command line, with `results.json` and `report.md` that are
   byte-identical across runs.
 
-[Unreleased]: https://github.com/NishikawaButterfly/quant-risk-engine/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/NishikawaButterfly/quant-risk-engine/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/NishikawaButterfly/quant-risk-engine/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/NishikawaButterfly/quant-risk-engine/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/NishikawaButterfly/quant-risk-engine/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/NishikawaButterfly/quant-risk-engine/releases/tag/v0.1.0
