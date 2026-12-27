@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, NoReturn
 
+import quantrisk
 from quantrisk.feasibility import check_feasibility
 from quantrisk.io import RunSpec, load_spec, write_run_artifacts
 from quantrisk.report import evaluate_spec, render_report, results_payload
@@ -17,6 +18,7 @@ def _parser() -> argparse.ArgumentParser:
         prog="quantrisk",
         description="Compute portfolio risk evidence from a JSON spec file.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {quantrisk.__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     validate = subparsers.add_parser(
